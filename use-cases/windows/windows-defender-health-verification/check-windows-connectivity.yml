@@ -1,0 +1,20 @@
+---
+- name: Check Windows VM connectivity
+  hosts: all
+  gather_facts: false
+  become: false
+
+  vars:
+    ansible_connection: winrm
+    ansible_port: 5985
+    ansible_winrm_transport: basic
+    ansible_winrm_server_cert_validation: ignore
+
+  tasks:
+    - name: Test Windows connectivity
+      ansible.windows.win_ping:
+      register: connectivity
+
+    - name: Display connectivity result
+      ansible.builtin.debug:
+        msg: "Windows connectivity successful: {{ connectivity.ping }}"
