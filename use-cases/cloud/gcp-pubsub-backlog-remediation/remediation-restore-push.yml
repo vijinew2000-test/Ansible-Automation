@@ -1,0 +1,65 @@
+---
+- name: Restore authenticated Pub/Sub push delivery
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    gcp_project_id: "REPLACE_WITH_GCP_PROJECT_ID"
+    pubsub_subscription: "REPLACE_WITH_SUBSCRIPTION_NAME"
+    receiver_url: "REPLACE_WITH_APPROVED_PUSH_ENDPOINT"
+    push_identity: "REPLACE_WITH_APPROVED_PUSH_SERVICE_ACCOUNT"
+    subscription_url: >-
+      https://pubsub.googleapis.com/v1/projects/{{ gcp_project_id }}/subscriptions/{{ pubsub_subscription }}
+
+  tasks:
+    - name: Validate required inputs
+      ansible.builtin.assert:
+        that:
+          - gcp_project_id | trim | length > 0
+          - "'REPLACE_WITH' not in gcp_project_id"
+          - pubsub_subscription | trim | length > 0
+          - "'REPLACE_WITH' not in pubsub_subscription"
+          - receiver_url | trim | length > 0
+          - "'REPLACE_WITH' not in receiver_url"
+          - push_identity | trim | length > 0
+          - "'REPLACE_WITH' not in push_identity"
+          - (gcp_access_token | default('') | trim | length) > 0
+        fail_msg: "Supply the approved Pub/Sub configuration and a short-lived access token."
+      no_log: true
+
+    - name: Restore push endpoint and authentication
+      ansible.builtin.uri:
+        url: "{{ subscription_url }}:modifyPushConfig"
+        method: POST
+        headers:
+          Authorization: "Bearer {{ gcp_access_token | trim }}"
+        body_format: json
+        body:
+          pushConfig:
+            pushEndpoint: "{{ receiver_url }}"
+            oidcToken:
+              serviceAccountEmail: "{{ push_identity }}"
+              audience: "{{ receiver_url }}"
+        validate_certs: true
+        follow_redirects: none
+        timeout: 30
+        status_code: 200
+      register: restore_result
+      failed_when: false
+      changed_when: (restore_result.status | default(-1) | int) == 200
+      no_log: true
+
+    - name: Check configuration update succeeded
+      ansible.builtin.assert:
+        that:
+          - (restore_result.status | default(-1) | int) == 200
+        fail_msg: >-
+          Push restoration failed.
+          HTTP status={{ restore_result.status | default(-1) }}.
+          401 usually indicates an invalid or expired token.
+          403 indicates an access denial.
+          -1 indicates a transport or module error.
+        success_msg: >-
+          Authenticated push configuration restored.
+          Message-processing recovery still needs verification.
