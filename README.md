@@ -674,3 +674,13 @@ Current example:
 - [GCP Pub/Sub backlog investigation and remediation](use-cases/cloud/gcp-pubsub-backlog-remediation/README.md) — correlates Pub/Sub backlog and age metrics with subscription and Cloud Run configuration, then permits only push restoration, a bounded capacity increase, or no action.
 
 Real project IDs, regions, endpoints, service-account identities, and access tokens are supplied at runtime and are not committed to this repository.
+
+## 24. Windows health-verification use cases
+
+Windows health checks use WinRM and read-only PowerShell to collect operational evidence without changing the selected VM.
+
+Current example:
+
+- [Windows Defender health verification](use-cases/windows/windows-defender-health-verification/README.md) — confirms Windows connectivity, checks the `WinDefend` service and Defender protection state, and reports `HEALTHY`, `NEEDS_ATTENTION`, or `NOT_INSTALLED`.
+
+Windows credentials are supplied through Unity inventory or protected runtime inputs and are not committed to this repository.
