@@ -1,0 +1,55 @@
+---
+- name: Check Windows Defender health
+  hosts: all
+  gather_facts: false
+  become: false
+
+  vars:
+    ansible_connection: winrm
+    ansible_port: 5985
+    ansible_winrm_transport: basic
+    ansible_winrm_server_cert_validation: ignore
+
+  tasks:
+    - name: Read Defender service and protection status
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = "Stop"
+
+        $service = Get-Service -Name "WinDefend" -ErrorAction SilentlyContinue
+
+        if (-not $service) {
+            [PSCustomObject]@{
+                ComputerName = $env:COMPUTERNAME
+                Result       = "NOT_INSTALLED"
+                Details      = "WinDefend service was not found."
+            } | ConvertTo-Json -Compress
+            exit 0
+        }
+
+        $status = Get-MpComputerStatus -ErrorAction Stop
+        $result = "NEEDS_ATTENTION"
+
+        if (
+            $service.Status -eq "Running" -and
+            $status.AntivirusEnabled -eq $true -and
+            $status.RealTimeProtectionEnabled -eq $true
+        ) {
+            $result = "HEALTHY"
+        }
+
+        [PSCustomObject]@{
+            ComputerName              = $env:COMPUTERNAME
+            Result                    = $result
+            ServiceStatus             = $service.Status.ToString()
+            RunningMode               = $status.AMRunningMode
+            AntivirusEnabled          = $status.AntivirusEnabled
+            RealTimeProtectionEnabled = $status.RealTimeProtectionEnabled
+            SignatureVersion          = $status.AntivirusSignatureVersion
+            SignatureLastUpdated      = "$($status.AntivirusSignatureLastUpdated)"
+        } | ConvertTo-Json -Compress
+      register: defender_check
+      changed_when: false
+
+    - name: Display Defender health report
+      ansible.builtin.debug:
+        msg: "{{ defender_check.stdout | trim | from_json }}"
