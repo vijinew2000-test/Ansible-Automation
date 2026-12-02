@@ -664,3 +664,13 @@ Current example:
 - [GCP VM provisioning with Terraform](use-cases/terraform/gcp-vm-provisioning/README.md) — provisions an Ubuntu Compute Engine VM with configurable sizing, networking, SSH public-key access, and optional public IP.
 
 The example avoids password-based startup scripts because passwords can be exposed through Terraform state and instance metadata. Terraform state, environment variable files, service-account keys, and private SSH keys are excluded from Git.
+
+## 23. Cloud operations automation use cases
+
+Cloud operations examples use API-based, read-only evidence collection followed by narrowly scoped and independently verified remediation.
+
+Current example:
+
+- [GCP Pub/Sub backlog investigation and remediation](use-cases/cloud/gcp-pubsub-backlog-remediation/README.md) — correlates Pub/Sub backlog and age metrics with subscription and Cloud Run configuration, then permits only push restoration, a bounded capacity increase, or no action.
+
+Real project IDs, regions, endpoints, service-account identities, and access tokens are supplied at runtime and are not committed to this repository.
