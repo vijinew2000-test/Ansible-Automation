@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GCP Pub/Sub remediation decision",
+  "description": "One approved action selected from investigation evidence.",
+  "type": "string",
+  "enum": [
+    "RESTORE_PUSH",
+    "INCREASE_CAPACITY",
+    "NO_ACTION"
+  ]
+}
