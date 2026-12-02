@@ -1,0 +1,274 @@
+---
+- name: Investigate GCP Pub/Sub backlog without changing resources
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    gcp_project_id: "REPLACE_WITH_GCP_PROJECT_ID"
+    gcp_region: "REPLACE_WITH_GCP_REGION"
+    pubsub_subscription: "REPLACE_WITH_SUBSCRIPTION_NAME"
+    cloud_run_service: "REPLACE_WITH_CLOUD_RUN_SERVICE"
+    expected_push_endpoint: "REPLACE_WITH_PUSH_ENDPOINT"
+    expected_push_service_account: "REPLACE_WITH_PUSH_SERVICE_ACCOUNT"
+    expected_delivery_mode: "push"
+    investigation_window_minutes: 15
+    metric_freshness_seconds: 300
+
+  tasks:
+    - name: Validate required runtime inputs
+      ansible.builtin.assert:
+        that:
+          - gcp_project_id | default('', true) | trim | length > 0
+          - gcp_region | default('', true) | trim | length > 0
+          - pubsub_subscription | default('', true) | trim | length > 0
+          - cloud_run_service | default('', true) | trim | length > 0
+          - expected_push_endpoint | default('', true) | trim | length > 0
+          - expected_push_service_account | default('', true) | trim | length > 0
+          - expected_delivery_mode in ['push', 'pull']
+          - investigation_window_minutes | int >= 5
+          - investigation_window_minutes | int <= 60
+          - metric_freshness_seconds | int >= 60
+        fail_msg: "Supply all configuration values through Unity Input Parameters."
+
+    - name: Validate token was supplied
+      ansible.builtin.assert:
+        that:
+          - gcp_access_token | default('', true) | trim | length > 0
+        fail_msg: "Supply gcp_access_token through Unity Input Parameters."
+      no_log: true
+
+    - name: Calculate investigation time window
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import datetime
+            import json
+            import os
+
+            end = datetime.datetime.now(datetime.timezone.utc)
+            start = end - datetime.timedelta(
+                minutes=int(os.environ["WINDOW_MINUTES"])
+            )
+
+            print(json.dumps({
+                "start": start.isoformat().replace("+00:00", "Z"),
+                "end": end.isoformat().replace("+00:00", "Z")
+            }))
+      environment:
+        WINDOW_MINUTES: "{{ investigation_window_minutes | int }}"
+      register: investigation_clock
+      changed_when: false
+
+    - name: Record investigation time window
+      ansible.builtin.set_fact:
+        investigation_window: "{{ investigation_clock.stdout | from_json }}"
+
+    - name: Read Pub/Sub subscription configuration
+      ansible.builtin.uri:
+        url: >-
+          https://pubsub.googleapis.com/v1/projects/{{ gcp_project_id }}/subscriptions/{{ pubsub_subscription }}
+        method: GET
+        headers:
+          Authorization: "Bearer {{ gcp_access_token | trim }}"
+        return_content: true
+        timeout: 30
+      register: subscription_response
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Read Cloud Run service configuration
+      ansible.builtin.uri:
+        url: >-
+          https://run.googleapis.com/v2/projects/{{ gcp_project_id }}/locations/{{ gcp_region }}/services/{{ cloud_run_service }}
+        method: GET
+        headers:
+          Authorization: "Bearer {{ gcp_access_token | trim }}"
+        return_content: true
+        timeout: 30
+      register: cloud_run_response
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Check configuration API access
+      ansible.builtin.assert:
+        that:
+          - subscription_response.status | default(-1) | int == 200
+          - cloud_run_response.status | default(-1) | int == 200
+        fail_msg: >-
+          Configuration read failed.
+          Pub/Sub HTTP={{ subscription_response.status | default(-1) }}.
+          Cloud Run HTTP={{ cloud_run_response.status | default(-1) }}.
+          401 means authentication failed.
+          403 requires checking IAM, API enablement, or organization policy.
+          404 requires checking resource names.
+        success_msg: "Pub/Sub and Cloud Run configuration access confirmed."
+
+    - name: Prepare monitoring queries
+      ansible.builtin.set_fact:
+        monitoring_queries:
+          - name: backlog
+            metric: pubsub.googleapis.com/subscription/num_unacked_messages_by_region
+            resource_filter: >-
+              resource.type="pubsub_subscription"
+              AND resource.labels.subscription_id="{{ pubsub_subscription }}"
+
+          - name: oldest_unacked_age
+            metric: pubsub.googleapis.com/subscription/oldest_unacked_message_age_by_region
+            resource_filter: >-
+              resource.type="pubsub_subscription"
+              AND resource.labels.subscription_id="{{ pubsub_subscription }}"
+
+          - name: push_responses
+            metric: pubsub.googleapis.com/subscription/push_request_count
+            resource_filter: >-
+              resource.type="pubsub_subscription"
+              AND resource.labels.subscription_id="{{ pubsub_subscription }}"
+
+          - name: active_instances
+            metric: run.googleapis.com/container/instance_count
+            resource_filter: >-
+              resource.type="cloud_run_revision"
+              AND resource.labels.service_name="{{ cloud_run_service }}"
+              AND resource.labels.location="{{ gcp_region }}"
+              AND metric.labels.state="active"
+
+          - name: cloud_run_responses
+            metric: run.googleapis.com/request_count
+            resource_filter: >-
+              resource.type="cloud_run_revision"
+              AND resource.labels.service_name="{{ cloud_run_service }}"
+              AND resource.labels.location="{{ gcp_region }}"
+
+    - name: Read monitoring evidence
+      ansible.builtin.uri:
+        url: >-
+          https://monitoring.googleapis.com/v3/projects/{{ gcp_project_id }}/timeSeries?{{ query_parameters | urlencode }}
+        method: GET
+        headers:
+          Authorization: "Bearer {{ gcp_access_token | trim }}"
+        return_content: true
+        timeout: 30
+      vars:
+        query_parameters:
+          filter: 'metric.type="{{ item.metric }}" AND {{ item.resource_filter }}'
+          interval.startTime: "{{ investigation_window.start }}"
+          interval.endTime: "{{ investigation_window.end }}"
+          view: FULL
+          pageSize: 1000
+      loop: "{{ monitoring_queries }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: monitoring_responses
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Initialize structured monitoring evidence
+      ansible.builtin.set_fact:
+        investigation_metrics: {}
+        evidence_gaps: []
+
+    - name: Record monitoring results without credentials
+      ansible.builtin.set_fact:
+        investigation_metrics: >-
+          {{
+            investigation_metrics | combine({
+              item.item.name: {
+                'http_status': item.status | default(-1),
+                'metric_type': item.item.metric,
+                'series': metric_body.timeSeries | default([]),
+                'missing': (
+                  metric_body.timeSeries | default([]) | length == 0
+                ),
+                'truncated': (
+                  metric_body.nextPageToken | default('') | length > 0
+                ),
+                'query_execution_errors': (
+                  metric_body.executionErrors | default([]) | length > 0
+                )
+              }
+            })
+          }}
+        evidence_gaps: >-
+          {{
+            evidence_gaps
+            + (
+              [item.item.name]
+              if (
+                item.status | default(-1) | int != 200
+                or metric_body.timeSeries | default([]) | length == 0
+                or metric_body.nextPageToken | default('') | length > 0
+                or metric_body.executionErrors | default([]) | length > 0
+              )
+              else []
+            )
+          }}
+      vars:
+        metric_body: "{{ item.json | default({}) }}"
+      loop: "{{ monitoring_responses.results }}"
+      no_log: true
+
+    - name: Build investigation report
+      ansible.builtin.set_fact:
+        investigation_result:
+          schema_version: 2
+          read_only: true
+          project: "{{ gcp_project_id }}"
+          region: "{{ gcp_region }}"
+          window: "{{ investigation_window }}"
+          metric_freshness_seconds: "{{ metric_freshness_seconds | int }}"
+          evidence_status: >-
+            {{ 'partial' if evidence_gaps | length > 0 else 'collected' }}
+          evidence_gaps: "{{ evidence_gaps }}"
+
+          expected_configuration:
+            push_endpoint: "{{ expected_push_endpoint }}"
+            push_service_account: "{{ expected_push_service_account }}"
+
+          subscription:
+            name: "{{ subscription_response.json.name }}"
+            topic: "{{ subscription_response.json.topic }}"
+            push_config: "{{ subscription_response.json.pushConfig | default({}) }}"
+            ack_deadline_seconds: "{{ subscription_response.json.ackDeadlineSeconds | default(none) }}"
+            retention: "{{ subscription_response.json.messageRetentionDuration | default(none) }}"
+            dead_letter_policy: "{{ subscription_response.json.deadLetterPolicy | default({}) }}"
+
+          cloud_run:
+            name: "{{ cloud_run_response.json.name }}"
+            uri: "{{ cloud_run_response.json.uri | default('') }}"
+            service_scaling: "{{ cloud_run_response.json.scaling | default({}) }}"
+            revision_scaling: "{{ cloud_run_response.json.template.scaling | default({}) }}"
+            concurrency: "{{ cloud_run_response.json.template.maxInstanceRequestConcurrency | default(none) }}"
+            reconciling: "{{ cloud_run_response.json.reconciling | default(false) }}"
+            latest_ready_revision: "{{ cloud_run_response.json.latestReadyRevision | default('') }}"
+            traffic: "{{ cloud_run_response.json.trafficStatuses | default([]) }}"
+
+          metrics: "{{ investigation_metrics }}"
+
+          workflow_guidance:
+            allowed_decisions:
+              - RESTORE_PUSH
+              - INCREASE_CAPACITY
+              - NO_ACTION
+            rules:
+              - "Compare sample timestamps with window.end. Ignore samples older than metric_freshness_seconds for current-state decisions."
+              - "Missing, stale, truncated, or failed queries are not zero values. Choose NO_ACTION when required evidence is insufficient."
+              - "RESTORE_PUSH requires backlog and confirmed endpoint, identity, or audience drift from the expected configuration."
+              - "A missing OIDC audience defaults to the push endpoint. Equivalent configured service URLs require review before declaring drift."
+              - "INCREASE_CAPACITY requires correct push configuration, sustained backlog growth, and active instances at the configured ceiling."
+              - "A low maximum alone does not prove overload. Review response codes for authentication or application failures."
+              - "Capacity remediation supports the approved service maximum change from 1 to 5 only."
+              - "Choose NO_ACTION for scaling when capacity is already 5, or while the service is reconciling."
+              - "This report does not inspect IAM bindings or application logs."
+              - "Gauge samples are snapshots; DELTA samples are counts within their intervals. Preserve region and revision labels."
+              - "Run separate verification after remediation."
+      no_log: true
+
+    - name: Display investigation result for the LLM workflow
+      ansible.builtin.debug:
+        msg: "{{ investigation_result }}"
