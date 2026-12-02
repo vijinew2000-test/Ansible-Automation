@@ -1,0 +1,139 @@
+---
+- name: Increase Cloud Run subscriber capacity
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    gcp_project_id: "REPLACE_WITH_GCP_PROJECT_ID"
+    gcp_region: "REPLACE_WITH_GCP_REGION"
+    cloud_run_service: "REPLACE_WITH_CLOUD_RUN_SERVICE"
+    service_name: >-
+      projects/{{ gcp_project_id }}/locations/{{ gcp_region }}/services/{{ cloud_run_service }}
+    service_url: "https://run.googleapis.com/v2/{{ service_name }}"
+    target_max_instances: 5
+
+  tasks:
+    - name: Validate required inputs
+      ansible.builtin.assert:
+        that:
+          - gcp_project_id | trim | length > 0
+          - "'REPLACE_WITH' not in gcp_project_id"
+          - gcp_region | trim | length > 0
+          - "'REPLACE_WITH' not in gcp_region"
+          - cloud_run_service | trim | length > 0
+          - "'REPLACE_WITH' not in cloud_run_service"
+          - (gcp_access_token | default('') | trim | length) > 0
+          - target_max_instances | int == 5
+        fail_msg: "Supply the approved Cloud Run resource values and a short-lived access token."
+      no_log: true
+
+    - name: Read current Cloud Run configuration
+      ansible.builtin.uri:
+        url: "{{ service_url }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ gcp_access_token | trim }}"
+        return_content: true
+        timeout: 30
+      register: current_service
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Verify configuration could be read
+      ansible.builtin.assert:
+        that:
+          - (current_service.status | default(-1) | int) == 200
+        fail_msg: >-
+          Could not read Cloud Run configuration.
+          HTTP={{ current_service.status | default(-1) }}.
+
+    - name: Record existing maximum
+      ansible.builtin.set_fact:
+        previous_max: >-
+          {{ current_service.json.get('scaling', {}).get('maxInstanceCount', 0) | int }}
+
+    - name: Check expected starting configuration
+      ansible.builtin.assert:
+        that:
+          - (previous_max | int) in [1, 5]
+          - not (current_service.json.get('reconciling', false) | bool)
+        fail_msg: >-
+          Expected maximum 1 or 5 and no update in progress.
+          Investigate configuration before changing capacity.
+
+    - name: Raise service maximum to five
+      ansible.builtin.uri:
+        url: "{{ service_url }}?updateMask=scaling.maxInstanceCount"
+        method: PATCH
+        headers:
+          Authorization: "Bearer {{ gcp_access_token | trim }}"
+        body_format: json
+        body:
+          name: "{{ service_name }}"
+          etag: "{{ current_service.json.etag }}"
+          scaling:
+            maxInstanceCount: "{{ target_max_instances | int }}"
+        return_content: true
+        timeout: 30
+      register: scaling_update
+      when: (previous_max | int) == 1
+      changed_when: (scaling_update.status | default(-1) | int) == 200
+      failed_when: false
+      no_log: true
+
+    - name: Verify scaling request was accepted
+      ansible.builtin.assert:
+        that:
+          - (scaling_update.status | default(-1) | int) == 200
+          - scaling_update.json.name is defined
+        fail_msg: >-
+          Scaling update failed.
+          HTTP={{ scaling_update.status | default(-1) }}.
+          A 403 indicates an access denial.
+      when: (previous_max | int) == 1
+
+    - name: Wait for scaling operation
+      ansible.builtin.uri:
+        url: "https://run.googleapis.com/v2/{{ scaling_update.json.name }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ gcp_access_token | trim }}"
+        return_content: true
+        timeout: 20
+      register: scaling_operation
+      until: scaling_operation.json.get('done', false) | bool
+      retries: 24
+      delay: 5
+      changed_when: false
+      when: (previous_max | int) == 1
+      no_log: true
+
+    - name: Verify operation completed without error
+      ansible.builtin.assert:
+        that:
+          - "'error' not in scaling_operation.json"
+        fail_msg: "Cloud Run reported a scaling operation failure."
+      when: (previous_max | int) == 1
+
+    - name: Read updated configuration
+      ansible.builtin.uri:
+        url: "{{ service_url }}"
+        method: GET
+        headers:
+          Authorization: "Bearer {{ gcp_access_token | trim }}"
+        return_content: true
+        timeout: 30
+      register: updated_service
+      changed_when: false
+      no_log: true
+
+    - name: Verify configured capacity
+      ansible.builtin.assert:
+        that:
+          - (updated_service.json.get('scaling', {}).get('maxInstanceCount', 0) | int) == 5
+        success_msg: >-
+          Maximum instances is 5.
+          Verify processing rate and backlog recovery separately.
+        fail_msg: "Expected maximum instances of 5 was not confirmed."
